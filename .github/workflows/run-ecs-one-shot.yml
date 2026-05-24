@@ -92,7 +92,11 @@ jobs:
             exit 1
           fi
 
+          # Task ARN から Task ID (UUID部分) を抽出して出力に設定
+          TASK_ID=$(echo "$TASK_ARN" | awk -F/ '{print $NF}')
+
           echo "task_arn=$TASK_ARN" >> "$GITHUB_OUTPUT"
+          echo "task_id=$TASK_ID" >> "$GITHUB_OUTPUT"
           echo "Started task: $TASK_ARN"
 
       - name: Wait until task stops
@@ -111,15 +115,30 @@ jobs:
 
       - name: Write workflow summary
         run: |
+          TASK_ID="${{ steps.run_task.outputs.task_id }}"
+          
+          # ロググループ名を動的に取得
+          LOG_GROUP="/ecs/${ECS_TASK_DEFINITION}"
+          
+          # プレフィックス 'ecs' と既存の環境変数からストリーム名を組み立て
+          LOG_STREAM="ecs/${ECS_CONTAINER_NAME}/${TASK_ID}"
+          
+          # AWSマネジメントコンソールのURLエンコード仕様 ($252F) に合わせてスラッシュを置換
+          LOG_GROUP_ENC=$(echo -n "$LOG_GROUP" | sed 's/\//\$252F/g')
+          LOG_STREAM_ENC=$(echo -n "$LOG_STREAM" | sed 's/\//\$252F/g')
+          
+          CW_URL="https://${AWS_REGION}.console.aws.amazon.com/cloudwatch/home?region=${AWS_REGION}#logsV2:log-groups/log-group/${LOG_GROUP_ENC}/log-events/${LOG_STREAM_ENC}"
+
           {
-            echo "## ECS one-shot task result"
+            echo "## :rocket: ECS one-shot task result"
             echo ""
-            echo "- Message: \`${{ inputs.message }}\`"
-            echo "- Region: \`$AWS_REGION\`"
-            echo "- Cluster: \`$ECS_CLUSTER\`"
-            echo "- Task definition: \`$ECS_TASK_DEFINITION\`"
-            echo "- Container: \`$ECS_CONTAINER_NAME\`"
-            echo "- Task ARN: \`${{ steps.run_task.outputs.task_arn }}\`"
+            echo "| 項目 | 設定値 |"
+            echo "| :--- | :--- |"
+            echo "| **Message** | \`${{ inputs.message }}\` |"
+            echo "| **Cluster** | \`$ECS_CLUSTER\` |"
+            echo "| **Task Definition** | \`$ECS_TASK_DEFINITION\` |"
+            echo "| **Task ID** | \`$TASK_ID\` |"
             echo ""
-            echo "CloudWatch Logs でコンテナ出力を確認してください。"
+            echo "### :page_with_curl: Logs"
+            echo "[👉 CloudWatch Logs でコンテナの出力を確認する]($CW_URL)"
           } >> "$GITHUB_STEP_SUMMARY"
