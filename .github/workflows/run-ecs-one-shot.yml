@@ -1,0 +1,125 @@
+name: Run ECS one-shot task
+
+run-name: ECS one-shot / ${{ inputs.message }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      message:
+        description: "CloudWatch Logs に出したい文字列"
+        required: true
+        type: string
+        default: "Hello from GitHub Actions"
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  run-ecs-task:
+    runs-on: ubuntu-latest
+
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+      ECS_TASK_DEFINITION: ${{ vars.ECS_TASK_DEFINITION }}
+      ECS_CONTAINER_NAME: ${{ vars.ECS_CONTAINER_NAME }}
+      ECS_SUBNETS: ${{ vars.ECS_SUBNETS }}
+      ECS_SECURITY_GROUPS: ${{ vars.ECS_SECURITY_GROUPS }}
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6.1.0
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Validate required variables
+        run: |
+          test -n "$AWS_REGION" || (echo "AWS_REGION が未設定です" && exit 1)
+          test -n "$ECS_CLUSTER" || (echo "ECS_CLUSTER が未設定です" && exit 1)
+          test -n "$ECS_TASK_DEFINITION" || (echo "ECS_TASK_DEFINITION が未設定です" && exit 1)
+          test -n "$ECS_CONTAINER_NAME" || (echo "ECS_CONTAINER_NAME が未設定です" && exit 1)
+          test -n "$ECS_SUBNETS" || (echo "ECS_SUBNETS が未設定です" && exit 1)
+          test -n "$ECS_SECURITY_GROUPS" || (echo "ECS_SECURITY_GROUPS が未設定です" && exit 1)
+
+      - name: Show caller identity
+        run: aws sts get-caller-identity
+
+      - name: Create overrides.json
+        env:
+          MESSAGE: ${{ inputs.message }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          data = {
+            "containerOverrides": [
+              {
+                "name": os.environ["ECS_CONTAINER_NAME"],
+                "environment": [
+                  {
+                    "name": "MESSAGE",
+                    "value": os.environ["MESSAGE"]
+                  }
+                ]
+              }
+            ]
+          }
+
+          with open("overrides.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False)
+          PY
+
+          cat overrides.json
+
+      - name: Run ECS standalone task
+        id: run_task
+        run: |
+          TASK_ARN=$(aws ecs run-task \
+            --cluster "$ECS_CLUSTER" \
+            --launch-type FARGATE \
+            --task-definition "$ECS_TASK_DEFINITION" \
+            --count 1 \
+            --network-configuration "awsvpcConfiguration={subnets=[${ECS_SUBNETS}],securityGroups=[${ECS_SECURITY_GROUPS}],assignPublicIp=ENABLED}" \
+            --overrides file://overrides.json \
+            --query 'tasks[0].taskArn' \
+            --output text)
+
+          if [ -z "$TASK_ARN" ] || [ "$TASK_ARN" = "None" ]; then
+            echo "タスク起動に失敗しました"
+            exit 1
+          fi
+
+          echo "task_arn=$TASK_ARN" >> "$GITHUB_OUTPUT"
+          echo "Started task: $TASK_ARN"
+
+      - name: Wait until task stops
+        run: |
+          aws ecs wait tasks-stopped \
+            --cluster "$ECS_CLUSTER" \
+            --tasks "${{ steps.run_task.outputs.task_arn }}"
+
+      - name: Show task result
+        run: |
+          aws ecs describe-tasks \
+            --cluster "$ECS_CLUSTER" \
+            --tasks "${{ steps.run_task.outputs.task_arn }}" \
+            --query 'tasks[0].{LastStatus:lastStatus,StopCode:stopCode,StoppedReason:stoppedReason,StartedAt:startedAt,StoppedAt:stoppedAt,TaskArn:taskArn}' \
+            --output table
+
+      - name: Write workflow summary
+        run: |
+          {
+            echo "## ECS one-shot task result"
+            echo ""
+            echo "- Message: \`${{ inputs.message }}\`"
+            echo "- Region: \`$AWS_REGION\`"
+            echo "- Cluster: \`$ECS_CLUSTER\`"
+            echo "- Task definition: \`$ECS_TASK_DEFINITION\`"
+            echo "- Container: \`$ECS_CONTAINER_NAME\`"
+            echo "- Task ARN: \`${{ steps.run_task.outputs.task_arn }}\`"
+            echo ""
+            echo "CloudWatch Logs でコンテナ出力を確認してください。"
+          } >> "$GITHUB_STEP_SUMMARY"
